@@ -74,9 +74,11 @@ def preview_search(body: SearchCriteria):
 def get_search(job_id: str):
     with db() as s:
         row = s.execute(
-            text("""SELECT id, label, status, planned_tasks, pending_tasks, failed_tasks,
-                           raw_count, prospect_count, unsupported, error, created_at, finished_at
+            text("""SELECT id, label, status, criteria, planned_tasks, pending_tasks, failed_tasks,
+                        raw_count, prospect_count, unsupported, error, created_at, finished_at
                     FROM search_jobs WHERE id=:i"""), {"i": job_id},
+
+            
         ).mappings().one_or_none()
     if not row:
         raise HTTPException(404, "introuvable")
@@ -114,25 +116,28 @@ def list_sources():
 
 
 # ============================== PROSPECTS ==============================
-
 @prospects.get("")
 def list_prospects(q: str | None = None, region: str | None = None, dept: str | None = None,
                    naf: str | None = None, min_score: float = 0, exclude_dnc: bool = False,
                    page: int = Query(1, ge=1), size: int = Query(50, ge=1, le=500)):
-    c = SearchCriteria(keywords=[q or "x"], region_codes=[region] if region else [],
+    c = SearchCriteria(keywords=["x"], domains=["x.fr"],
+                       region_codes=[region] if region else [],
                        dept_codes=[dept] if dept else [], naf_codes=[naf] if naf else [],
                        min_score=min_score,
                        dnc_policy="exclude_listed" if exclude_dnc else "any")
     pp, a = prospect_predicates(c, "p")
     ph, b = phone_predicates(c, "pp")
     ex, d = exclusion_predicates(c, "p")
+    name_sql = "TRUE"
     params = {**a, **b, **d, "limit": size, "offset": (page - 1) * size}
-
+    if q:
+        name_sql = "p.display_name ILIKE :q"
+        params["q"] = f"%{q}%"
+    where = f"{pp} AND {ph} AND {ex} AND {name_sql}"
     with db() as s:
         total = s.execute(
             text(f"SELECT count(DISTINCT p.id) FROM prospects p "
-                 f"JOIN prospect_phones pp ON pp.prospect_id=p.id "
-                 f"WHERE {pp} AND {ph} AND {ex}"), params,
+                 f"JOIN prospect_phones pp ON pp.prospect_id=p.id WHERE {where}"), params,
         ).scalar_one()
         rows = s.execute(
             text(f"""SELECT p.id, p.display_name, p.siret, p.naf_code, p.postal_code, p.city,
@@ -141,7 +146,7 @@ def list_prospects(q: str | None = None, region: str | None = None, dept: str | 
                                 'validation', validation))
                              FROM prospect_phones x WHERE x.prospect_id=p.id) AS phones
                      FROM prospects p JOIN prospect_phones pp ON pp.prospect_id=p.id
-                     WHERE {pp} AND {ph} AND {ex}
+                     WHERE {where}
                      GROUP BY p.id ORDER BY p.score DESC LIMIT :limit OFFSET :offset"""), params,
         ).mappings().all()
     return {"total": total, "items": [dict(r) for r in rows]}
@@ -225,6 +230,13 @@ def create_export(body: ExportIn):
     export_csv.delay(str(eid))
     return {"export_id": str(eid)}
 
+@exports.get("")
+def list_exports():
+    with db() as s:
+        rows = s.execute(text("SELECT id, job_id, status, row_count, created_at, finished_at "
+                              "FROM exports ORDER BY created_at DESC LIMIT 100")).mappings().all()
+    return [dict(r) for r in rows]
+
 
 @exports.get("/{export_id}")
 def export_status(export_id: str):
@@ -276,6 +288,14 @@ def log_call(body: CallIn):
                   {"e": body.e164, "o": body.outcome})
     return {"ok": True}
 
+@searches.get("")
+def list_searches(limit: int = Query(50, ge=1, le=200)):
+    with db() as s:
+        rows = s.execute(text("""SELECT id, label, status, planned_tasks, pending_tasks, failed_tasks,
+                                        raw_count, prospect_count, created_at, finished_at
+                                 FROM search_jobs ORDER BY created_at DESC LIMIT :l"""),
+                         {"l": limit}).mappings().all()
+    return [dict(r) for r in rows]
 
 # ============================== STATS ==============================
 
@@ -297,6 +317,91 @@ def get_stats():
 def health():
     return {"status": "ok"}
 
+import re
 
-for router in (searches, prospects, phones, exports, suppressions, calls, stats):
+config = APIRouter(prefix="/v1/config", tags=["config"], dependencies=[Depends(auth)])
+ENV_FILE = os.getenv("ENV_FILE", ".env")
+MASK = "••••"
+
+
+def _f(key, label, group, secret=False, type="text", help=""):
+    return {"key": key, "label": label, "group": group, "secret": secret, "type": type, "help": help}
+
+
+CONFIG_FIELDS = [
+    _f("DEFAULT_REGION", "Région par défaut", "Général", help="Code ISO utilisé pour normaliser les numéros (FR)"),
+    _f("MAX_TASKS_HARD", "Plafond de tâches par job", "Général", type="number"),
+    _f("JOB_SWEEP_SECONDS", "Intervalle du sweep (s)", "Général", type="number", help="Resynchronisation des jobs bloqués"),
+    _f("HTTP_CACHE_TTL", "TTL du cache HTTP (s)", "Cache & crawl", type="number"),
+    _f("CRAWL_TTL_FOUND", "TTL crawl : numéros trouvés (jours)", "Cache & crawl", type="number"),
+    _f("CRAWL_TTL_EMPTY", "TTL crawl : rien trouvé (jours)", "Cache & crawl", type="number"),
+    _f("CRAWL_TTL_DEAD", "TTL crawl : site mort (jours)", "Cache & crawl", type="number"),
+    _f("INSEE_CLIENT_ID", "INSEE – Client ID", "Registres", True),
+    _f("INSEE_CLIENT_SECRET", "INSEE – Client Secret", "Registres", True),
+    _f("OPENCORPORATES_KEY", "OpenCorporates – clé", "Registres", True),
+    _f("COMPANIES_HOUSE_KEY", "Companies House – clé", "Registres", True),
+    _f("PAPPERS_KEY", "Pappers – clé (payant)", "Registres", True),
+    _f("FOURSQUARE_KEY", "Foursquare – clé", "Annuaires", True),
+    _f("TOMTOM_KEY", "TomTom – clé", "Annuaires", True),
+    _f("BING_MAPS_KEY", "Bing Maps – clé", "Annuaires", True),
+    _f("GOOGLE_PLACES_KEY", "Google Places – clé (payant)", "Annuaires", True),
+    _f("TWILIO_SID", "Twilio – Account SID", "Validation HLR", True),
+    _f("TWILIO_TOKEN", "Twilio – Auth Token", "Validation HLR", True),
+    _f("SCRAPE_PROXIES", "Proxies de scraping", "Réseau", True, help="URLs séparées par des virgules"),
+]
+_ALLOWED = {f["key"]: f for f in CONFIG_FIELDS}
+
+
+def _read_env() -> dict[str, str]:
+    out = {}
+    if os.path.exists(ENV_FILE):
+        for ln in open(ENV_FILE, encoding="utf-8").read().splitlines():
+            m = re.match(r"^\s*([A-Z0-9_]+)\s*=(.*)$", ln)
+            if m:
+                out[m.group(1)] = m.group(2).strip()
+    return out
+
+
+@config.get("")
+def get_config():
+    file_vals = _read_env()
+    fields = []
+    for f in CONFIG_FIELDS:
+        v = file_vals.get(f["key"], str(getattr(settings(), f["key"].lower(), "") or ""))
+        shown = (MASK + v[-4:] if len(v) > 4 else MASK) if (f["secret"] and v) else v
+        fields.append({**f, "value": shown, "is_set": bool(v)})
+    return {"env_file": ENV_FILE, "exists": os.path.exists(ENV_FILE), "fields": fields}
+
+
+class ConfigIn(BaseModel):
+    values: dict[str, str]
+
+
+@config.put("")
+def put_config(body: ConfigIn):
+    updates = {}
+    for k, v in body.values.items():
+        f = _ALLOWED.get(k)
+        if not f or "\n" in v or "\r" in v:
+            continue
+        if f["secret"] and v.startswith(MASK):
+            continue
+        updates[k] = v.strip()
+    lines = open(ENV_FILE, encoding="utf-8").read().splitlines() if os.path.exists(ENV_FILE) else []
+    seen, out = set(), []
+    for ln in lines:
+        m = re.match(r"^\s*([A-Z0-9_]+)\s*=", ln)
+        if m and m.group(1) in updates:
+            out.append(f"{m.group(1)}={updates[m.group(1)]}")
+            seen.add(m.group(1))
+        else:
+            out.append(ln)
+    out += [f"{k}={v}" for k, v in updates.items() if k not in seen]
+    with open(ENV_FILE, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(out) + "\n")
+    settings.cache_clear()
+    return {"saved": sorted(updates), "restart_required": True}
+
+for router in (searches, prospects, phones, exports, suppressions, calls, stats, config):
     app.include_router(router)
+    

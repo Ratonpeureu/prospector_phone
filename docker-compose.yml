@@ -26,7 +26,7 @@ services:
     volumes: [redisdata:/data]
   api:
     <<: *app
-    command: uvicorn app.api.main:app --host 0.0.0.0 --port 8000 --workers 4
+    command: uvicorn app.api:app --host 0.0.0.0 --port 8000 --workers 4
     ports: ["8000:8000"]
   worker:
     <<: *app
@@ -34,6 +34,12 @@ services:
   beat:
     <<: *app
     command: celery -A app.celery_app beat -l INFO
+
+  front:
+    build: ./front_end
+    ports: ["8080:80"]
+    depends_on: [api]
+    restart: unless-stopped
 volumes:
   pgdata:
   redisdata:
