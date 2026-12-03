@@ -1,0 +1,39 @@
+version: "3.9"
+x-app: &app
+  build: .
+  env_file: .env
+  depends_on:
+    postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: discovery
+      POSTGRES_USER: discovery
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck: { test: ["CMD-SHELL","pg_isready -U discovery"], interval: 5s, retries: 20 }
+    ports: ["5432:5432"]
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD}
+    healthcheck: { test: ["CMD","redis-cli","-a","${REDIS_PASSWORD}","ping"], interval: 5s, retries: 20 }
+    volumes: [redisdata:/data]
+  api:
+    <<: *app
+    command: uvicorn app.api.main:app --host 0.0.0.0 --port 8000 --workers 4
+    ports: ["8000:8000"]
+  worker:
+    <<: *app
+    command: celery -A app.celery_app worker -Q discovery,enrich,validate,export,maintenance -c 12 --max-tasks-per-child=200
+  beat:
+    <<: *app
+    command: celery -A app.celery_app beat -l INFO
+volumes:
+  pgdata:
+  redisdata:

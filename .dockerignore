@@ -1,0 +1,10 @@
+node_modules
+front_end/node_modules
+front_end/dist
+front_end/.expo
+__pycache__
+*.pyc
+.pytest_cache
+.git
+.env
+data

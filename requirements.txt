@@ -1,0 +1,16 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+sqlalchemy==2.0.36
+psycopg[binary]==3.2.3
+celery[redis]==5.4.0
+redis==5.2.1
+httpx[http2]==0.28.1
+phonenumbers==8.13.52
+pydantic==2.10.4
+pydantic-settings==2.7.0
+beautifulsoup4==4.12.3
+lxml==5.3.0
+pdfminer.six==20240706
+orjson==3.10.13
+structlog==24.4.0
+pytest==8.3.4
